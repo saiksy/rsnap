@@ -68,6 +68,8 @@ pub enum ToolbarItemKind {
 	Pen,
 	/// Arrow annotation tool.
 	Arrow,
+	/// Rectangle outline annotation tool.
+	Rectangle,
 	/// Text annotation tool.
 	Text,
 	/// Mosaic annotation tool.
@@ -95,7 +97,13 @@ impl ToolbarItemKind {
 	pub const fn is_mode_tool(self) -> bool {
 		matches!(
 			self,
-			Self::Pointer | Self::Pen | Self::Arrow | Self::Text | Self::Mosaic | Self::Spotlight
+			Self::Pointer
+				| Self::Pen
+				| Self::Arrow
+				| Self::Rectangle
+				| Self::Text
+				| Self::Mosaic
+				| Self::Spotlight
 		)
 	}
 }

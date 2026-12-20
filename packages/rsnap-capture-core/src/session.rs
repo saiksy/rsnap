@@ -191,6 +191,7 @@ impl CaptureSessionCore {
 			ToolbarItemKind::Pointer
 			| ToolbarItemKind::Pen
 			| ToolbarItemKind::Arrow
+			| ToolbarItemKind::Rectangle
 			| ToolbarItemKind::Text
 			| ToolbarItemKind::Mosaic
 			| ToolbarItemKind::Spotlight => {
@@ -229,6 +230,7 @@ impl CaptureSessionCore {
 				self.toolbar_item(ToolbarItemKind::Pointer, true),
 				self.toolbar_item(ToolbarItemKind::Pen, true),
 				self.toolbar_item(ToolbarItemKind::Arrow, true),
+				self.toolbar_item(ToolbarItemKind::Rectangle, true),
 				self.toolbar_item(ToolbarItemKind::Text, self.config.allow_text_input),
 				self.toolbar_item(ToolbarItemKind::Spotlight, true),
 				self.toolbar_item(ToolbarItemKind::Mosaic, true),
@@ -401,7 +403,7 @@ mod tests {
 
 		assert_eq!(session.scene_model().mode, CaptureMode::Frozen);
 		assert_eq!(session.scene_model().cursor_intent, CursorIntent::Grab);
-		assert_eq!(session.scene_model().toolbar_items.len(), 13);
+		assert_eq!(session.scene_model().toolbar_items.len(), 14);
 		assert!(
 			session
 				.scene_model()

@@ -576,6 +576,33 @@ mod tests {
 	}
 
 	#[test]
+	fn rectangle_drag_and_export_render_the_same_outline_at_double_scale() {
+		let bounds = GlobalRect::new(0, 0, 80, 60);
+		let background = Rgba([32, 40, 50, 255]);
+		let source = RgbaImage::from_pixel(160, 120, background);
+		let mut editor = Editor::new(RgbaExportImage::from_image(source));
+
+		assert!(editor.begin(ToolbarItemKind::Rectangle, 10., 15., bounds, Default::default()));
+		assert!(editor.drag(60., 45., bounds));
+
+		let preview = editor.job(bounds, Default::default()).render().unwrap();
+
+		assert!(editor.end(bounds));
+
+		let export = editor.job(bounds, Default::default()).render_for_export(None).unwrap();
+		let image = export.as_image();
+
+		assert_eq!(image, preview.as_image());
+
+		for (x, y) in [(20, 60), (120, 60), (70, 30), (70, 90)] {
+			assert_ne!(image.get_pixel(x, y), &background);
+		}
+
+		assert_eq!(image.get_pixel(70, 60), &background);
+		assert_eq!(image.get_pixel(10, 10), &background);
+	}
+
+	#[test]
 	fn mosaic_moves_share_history_with_cuts_and_clicks_leave_it_intact() {
 		let bounds = GlobalRect::new(0, 0, 120, 90);
 		let source = RgbaImage::from_fn(120, 90, |x, y| {

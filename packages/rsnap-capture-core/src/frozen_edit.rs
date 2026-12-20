@@ -26,6 +26,11 @@ enum ActiveFrozenOverlayEdit {
 		points: Vec<FrozenOverlayEditPoint>,
 		style: FrozenOverlayEditStrokeStyle,
 	},
+	Rectangle {
+		start: FrozenOverlayEditPoint,
+		current: FrozenOverlayEditPoint,
+		style: FrozenOverlayEditStrokeStyle,
+	},
 	Arrow {
 		start: FrozenOverlayEditPoint,
 		current: FrozenOverlayEditPoint,
@@ -116,6 +121,15 @@ impl FrozenOverlayEditSession {
 
 		match tool {
 			ToolbarItemKind::Pen => self.begin_pen(point, style.stroke),
+			ToolbarItemKind::Rectangle => {
+				self.active_interaction = Some(ActiveFrozenOverlayEdit::Rectangle {
+					start: point,
+					current: point,
+					style: style.stroke,
+				});
+
+				true
+			},
 			ToolbarItemKind::Arrow => self.begin_arrow(point, style.stroke),
 			ToolbarItemKind::Mosaic =>
 				self.begin_move(point, tool) || self.begin_mosaic(point, style.mosaic),
@@ -173,6 +187,12 @@ impl FrozenOverlayEditSession {
 
 				ActiveFrozenOverlayEdit::Pen { points, style }
 			},
+			ActiveFrozenOverlayEdit::Rectangle { start, style, .. } =>
+				ActiveFrozenOverlayEdit::Rectangle {
+					start,
+					current: selection.clamp_point(point),
+					style,
+				},
 			ActiveFrozenOverlayEdit::Arrow { start, style, .. } => ActiveFrozenOverlayEdit::Arrow {
 				start,
 				current: selection.clamp_point(point),
@@ -240,6 +260,15 @@ impl FrozenOverlayEditSession {
 			ActiveFrozenOverlayEdit::Pen { points, style } => self.finish_pen(points, style),
 			ActiveFrozenOverlayEdit::Arrow { start, current, style } =>
 				self.finish_arrow(start, current, style),
+			ActiveFrozenOverlayEdit::Rectangle { start, current, style } => {
+				let Some(outline) = rectangle_outline(start, current, style) else {
+					return false;
+				};
+
+				self.add(FrozenOverlayEditElement::Pen(outline));
+
+				true
+			},
 			ActiveFrozenOverlayEdit::Mosaic { anchor, current, style } =>
 				self.finish_mosaic(selection, anchor, current, style),
 			ActiveFrozenOverlayEdit::MosaicMove { pending_drag: Some(_), .. } => false,
@@ -608,6 +637,7 @@ impl FrozenOverlayEditSession {
 				Some(index),
 			Some(
 				ActiveFrozenOverlayEdit::Pen { .. }
+				| ActiveFrozenOverlayEdit::Rectangle { .. }
 				| ActiveFrozenOverlayEdit::Arrow { .. }
 				| ActiveFrozenOverlayEdit::Mosaic { .. }
 				| ActiveFrozenOverlayEdit::MosaicMove { pending_drag: Some(_), .. }
@@ -623,6 +653,7 @@ impl FrozenOverlayEditSession {
 			Some(ActiveFrozenOverlayEdit::TextMove { index, .. }) => Some(index),
 			Some(
 				ActiveFrozenOverlayEdit::Pen { .. }
+				| ActiveFrozenOverlayEdit::Rectangle { .. }
 				| ActiveFrozenOverlayEdit::Arrow { .. }
 				| ActiveFrozenOverlayEdit::Mosaic { .. }
 				| ActiveFrozenOverlayEdit::MosaicMove { .. }
@@ -654,6 +685,8 @@ impl FrozenOverlayEditSession {
 		match self.active_interaction.as_ref()? {
 			ActiveFrozenOverlayEdit::Pen { points, style } =>
 				Some(FrozenOverlayEditPen { points: points.clone(), style: *style }),
+			ActiveFrozenOverlayEdit::Rectangle { start, current, style } =>
+				rectangle_outline(*start, *current, *style),
 			ActiveFrozenOverlayEdit::Arrow { .. }
 			| ActiveFrozenOverlayEdit::Mosaic { .. }
 			| ActiveFrozenOverlayEdit::MosaicMove { .. }
@@ -666,7 +699,8 @@ impl FrozenOverlayEditSession {
 		match self.active_interaction.as_ref()? {
 			ActiveFrozenOverlayEdit::Arrow { start, current, style } =>
 				Some(FrozenOverlayEditArrow { start: *start, end: *current, style: *style }),
-			ActiveFrozenOverlayEdit::Pen { .. }
+			ActiveFrozenOverlayEdit::Rectangle { .. }
+			| ActiveFrozenOverlayEdit::Pen { .. }
 			| ActiveFrozenOverlayEdit::Mosaic { .. }
 			| ActiveFrozenOverlayEdit::MosaicMove { .. }
 			| ActiveFrozenOverlayEdit::TextMove { .. }
@@ -682,6 +716,7 @@ impl FrozenOverlayEditSession {
 				current_annotation, pending_drag: None, ..
 			} => Some(*current_annotation),
 			ActiveFrozenOverlayEdit::Pen { .. }
+			| ActiveFrozenOverlayEdit::Rectangle { .. }
 			| ActiveFrozenOverlayEdit::Arrow { .. }
 			| ActiveFrozenOverlayEdit::MosaicMove { pending_drag: Some(_), .. }
 			| ActiveFrozenOverlayEdit::TextMove { .. }
@@ -697,6 +732,7 @@ impl FrozenOverlayEditSession {
 					style: *style,
 				}),
 			ActiveFrozenOverlayEdit::Pen { .. }
+			| ActiveFrozenOverlayEdit::Rectangle { .. }
 			| ActiveFrozenOverlayEdit::Arrow { .. }
 			| ActiveFrozenOverlayEdit::Mosaic { .. }
 			| ActiveFrozenOverlayEdit::MosaicMove { .. }
@@ -709,12 +745,35 @@ impl FrozenOverlayEditSession {
 			ActiveFrozenOverlayEdit::TextMove { current_annotation, .. } =>
 				Some(current_annotation.clone()),
 			ActiveFrozenOverlayEdit::Pen { .. }
+			| ActiveFrozenOverlayEdit::Rectangle { .. }
 			| ActiveFrozenOverlayEdit::Arrow { .. }
 			| ActiveFrozenOverlayEdit::Mosaic { .. }
 			| ActiveFrozenOverlayEdit::MosaicMove { .. }
 			| ActiveFrozenOverlayEdit::Spotlight { .. } => None,
 		}
 	}
+}
+
+fn rectangle_outline(
+	start: FrozenOverlayEditPoint,
+	end: FrozenOverlayEditPoint,
+	style: FrozenOverlayEditStrokeStyle,
+) -> Option<FrozenOverlayEditPen> {
+	let rect = normalized_rect(start, end);
+
+	if rect.width < RECT_MIN_SIZE_POINTS || rect.height < RECT_MIN_SIZE_POINTS {
+		return None;
+	}
+
+	let points = vec![
+		start,
+		FrozenOverlayEditPoint::new(end.x, start.y),
+		end,
+		FrozenOverlayEditPoint::new(start.x, end.y),
+		start,
+	];
+
+	Some(FrozenOverlayEditPen { points, style })
 }
 
 // Show the mask only if releasing the pointer will keep it in the export.
@@ -838,6 +897,45 @@ mod tests {
 		assert!(snapshot.can_undo);
 		assert_eq!(snapshot.elements.len(), 1);
 		assert!(matches!(snapshot.elements[0], FrozenOverlayEditElement::Pen(_)));
+	}
+
+	#[test]
+	fn rectangle_preview_matches_clipped_outline_and_history() {
+		let mut session = FrozenOverlayEditSession::default();
+		let style = FrozenOverlayEditStyle::default();
+		let start = FrozenOverlayEditPoint::new(90., 80.);
+
+		assert!(session.begin(ToolbarItemKind::Rectangle, start, selection(), style));
+		assert!(session.update(FrozenOverlayEditPoint::new(88., 30.), selection()));
+		assert!(session.snapshot().preview_pen.is_none());
+		assert!(!session.finish(selection()));
+		assert!(!session.snapshot().can_undo);
+
+		assert!(session.begin(ToolbarItemKind::Rectangle, start, selection(), style));
+		assert!(session.update(FrozenOverlayEditPoint::new(0., 0.), selection()));
+
+		let outline = session.snapshot().preview_pen.expect("rectangle preview");
+
+		assert_eq!(outline.style, style.stroke);
+		assert_eq!(
+			outline.points,
+			[
+				start,
+				FrozenOverlayEditPoint::new(10., 80.),
+				FrozenOverlayEditPoint::new(10., 20.),
+				FrozenOverlayEditPoint::new(90., 20.),
+				start,
+			]
+		);
+		assert!(session.finish(selection()));
+
+		let saved = session.snapshot();
+
+		assert_eq!(saved.elements, [FrozenOverlayEditElement::Pen(outline)]);
+		assert!(session.undo());
+		assert!(session.snapshot().elements.is_empty());
+		assert!(session.redo());
+		assert_eq!(session.snapshot().elements, saved.elements);
 	}
 
 	#[test]

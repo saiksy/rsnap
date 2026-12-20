@@ -185,7 +185,10 @@ impl Overlay {
 						}))
 				})
 		};
-		let stroke = matches!(tool, ToolbarItemKind::Arrow | ToolbarItemKind::Pen);
+		let stroke = matches!(
+			tool,
+			ToolbarItemKind::Rectangle | ToolbarItemKind::Arrow | ToolbarItemKind::Pen
+		);
 		let size = value.to_string();
 		let label = if stroke || value_width < 42. {
 			size

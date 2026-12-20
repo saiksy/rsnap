@@ -145,6 +145,7 @@ impl Overlay {
 						i.kind,
 						ToolbarItemKind::Pen
 							| ToolbarItemKind::Arrow
+							| ToolbarItemKind::Rectangle
 							| ToolbarItemKind::Text
 							| ToolbarItemKind::Spotlight
 							| ToolbarItemKind::Mosaic
@@ -259,6 +260,7 @@ impl Overlay {
 				ToolbarItemKind::Pointer => (t!("Pointer"), ""),
 				ToolbarItemKind::Pen => (t!("Pen"), ""),
 				ToolbarItemKind::Arrow => (t!("Arrow"), ""),
+				ToolbarItemKind::Rectangle => (t!("Rectangle"), ""),
 				ToolbarItemKind::Text => (t!("Text"), ""),
 				ToolbarItemKind::Mosaic if item.selected && self.scroll.is_none() =>
 					(t!("Drag a mask to move it."), ""),
@@ -437,6 +439,7 @@ pub(super) fn glyph(tool: ToolbarItemKind) -> &'static str {
 		ToolbarItemKind::Pointer => "\u{e1dc}",
 		ToolbarItemKind::Pen => "\u{e3b4}",
 		ToolbarItemKind::Arrow => "\u{e092}",
+		ToolbarItemKind::Rectangle => "\u{e3f0}",
 		ToolbarItemKind::Text => "\u{e48a}",
 		ToolbarItemKind::Mosaic => "\u{e8c4}",
 		ToolbarItemKind::Spotlight => "\u{e626}",

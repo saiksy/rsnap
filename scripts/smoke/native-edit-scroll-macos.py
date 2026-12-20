@@ -17,7 +17,7 @@ from lib.window_list import visible_windows
 spec = importlib.util.spec_from_file_location("edge_driver", Path(__file__).with_name("native-drag-edges-macos.py"))
 edge = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(edge)
-TOOLS = "Pointer Pen Arrow Text Spotlight Mosaic Center Scroll Cut Undo Redo OCR Copy Save".split()
+TOOLS = "Pointer Pen Arrow Rectangle Text Spotlight Mosaic Center Scroll Cut Undo Redo OCR Copy Save".split()
 # options.rs aligns the ten swatches with the right edge of the toolbar.
 PALETTE_START = len(TOOLS) - 10
 PLUS_COLUMN = PALETTE_START - 1
@@ -176,7 +176,7 @@ def exercise(app, probe, tmp, processes, prefs, scroll_only, scroll_anywhere, ar
         if matches < 8:
             raise ValueError(f"{tool} did not apply the orange swatch in {area}")
 
-    for name in [] if scroll_only else ["Pen", "Undo", "Redo", "Arrow", "Text", "Mosaic", "Spotlight"]:
+    for name in [] if scroll_only else ["Pen", "Undo", "Redo", "Arrow", "Rectangle", "Text", "Mosaic", "Spotlight"]:
         if name != "Pen":
             cap = freeze()
         choose("Pen" if name in ["Undo","Redo"] else name)
@@ -192,8 +192,8 @@ def exercise(app, probe, tmp, processes, prefs, scroll_only, scroll_anywhere, ar
                 option(column)
                 edge.drag(probe, (x+64, y+top), (x+296, y+top+48))
         else:
-            if name == "Spotlight":
-                option(ORANGE_COLUMN)  # Color selection should enable the initially hidden border.
+            if name in ("Rectangle", "Spotlight"):
+                option(ORANGE_COLUMN)
             edge.drag(probe,(x+76,y+60),(x+275,y+161))
         if artifacts and name not in ("Undo", "Redo"):
             sleep(0.25)
@@ -233,6 +233,15 @@ def exercise(app, probe, tmp, processes, prefs, scroll_only, scroll_anywhere, ar
                 middle=(110*scale)*image[2]
                 if image[3][90*scale][middle:middle+3] != base[3][90*scale][middle:middle+3]:
                     raise ValueError("Spotlight dimmed the selected interior.")
+            elif name == "Rectangle":
+                require_stroke(name, bounds)
+                for area in ((90, 56, 250, 64), (90, 157, 250, 165),
+                             (72, 75, 80, 145), (271, 75, 279, 145)):
+                    require_orange(image, name, area)
+                interior = slice(90 * scale * image[2], 260 * scale * image[2])
+                if any(image[3][row][interior] != base[3][row][interior]
+                       for row in range(75 * scale, 145 * scale)):
+                    raise ValueError("Rectangle changed pixels inside the outline.")
             elif name=="Text":
                 require_orange(image, name, (85, 80, 155, 130))
                 if not (55<l<115 and 65<t<120 and r<300 and b<160 and count>20):
