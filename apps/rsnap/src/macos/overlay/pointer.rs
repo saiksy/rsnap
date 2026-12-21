@@ -3,8 +3,44 @@ use std::{cell::RefCell, collections::VecDeque};
 
 use gpui::{Context, Pixels, Point, Window};
 
-use crate::macos::overlay::{Overlay, Phase, display_clock::Change};
-use rsnap_capture_core::CaptureMode;
+use crate::macos::{
+	material::Frame,
+	overlay::{Overlay, Phase, display_clock::Change},
+};
+use rsnap_capture_core::{CaptureMode, ToolbarItemKind};
+
+#[derive(Default, PartialEq)]
+pub(super) enum CopyClick {
+	#[default]
+	Idle,
+	FirstDown,
+	FirstUp,
+	SecondDown,
+}
+
+impl CopyClick {
+	pub(super) fn press(&mut self, count: usize, inside: bool) {
+		*self = match count {
+			1 if inside => Self::FirstDown,
+			2 if inside && *self == Self::FirstUp => Self::SecondDown,
+			_ => Self::Idle,
+		};
+	}
+
+	pub(super) fn release(&mut self, inside: bool) -> bool {
+		let pressed = std::mem::take(self);
+
+		if inside && pressed == Self::FirstDown {
+			*self = Self::FirstUp;
+		}
+
+		inside && pressed == Self::SecondDown
+	}
+}
+
+fn inside_selection((left, top, width, height): Frame, x: f32, y: f32) -> bool {
+	(left..left + width).contains(&x) && (top..top + height).contains(&y)
+}
 
 #[derive(Default)]
 pub(super) struct PendingPointer(RefCell<VecDeque<(Point<Pixels>, Phase)>>);
@@ -37,6 +73,26 @@ impl Phase {
 }
 
 impl Overlay {
+	pub(super) fn copy_target(&self, pos: Point<Pixels>, window: &Window) -> bool {
+		let scene = self.core.scene_model();
+		let Some(selection) = scene.frozen_selection else { return false };
+
+		if scene.mode != CaptureMode::Frozen
+			|| self.busy
+			|| self.scroll.is_some()
+			|| self.review.cutting
+			|| self.size_drag.is_some()
+			|| self.editor.as_ref().is_some_and(|e| e.editing_text())
+			|| self.style_tool() == Some(ToolbarItemKind::Text)
+		{
+			return false;
+		}
+
+		let padding = f32::from(window.viewport_size().height) - self.frame.monitor.height as f32;
+
+		inside_selection(self.selection_frame(selection), pos.x.into(), f32::from(pos.y) - padding)
+	}
+
 	pub(in crate::macos) fn native_pointer(
 		&self,
 		window: &Window,
@@ -136,7 +192,34 @@ impl Overlay {
 
 #[cfg(test)]
 mod tests {
-	use crate::macos::overlay::pointer::{PendingPointer, Phase};
+	use crate::macos::overlay::pointer::{CopyClick, PendingPointer, Phase, inside_selection};
+
+	#[test]
+	fn copy_requires_two_complete_clicks_inside_the_visible_image() {
+		let frame = (20., 30., 80., 40.);
+		let mut click = CopyClick::default();
+
+		assert!(inside_selection(frame, 20., 30.));
+		assert!(!inside_selection(frame, 100., 50.));
+		assert!(!inside_selection(frame, 30., 70.));
+
+		for (first_down, first_up, second_down, second_up) in [
+			(false, true, true, true),
+			(true, false, true, true),
+			(true, true, false, true),
+			(true, true, true, false),
+			(true, true, true, true),
+		] {
+			click.press(1, first_down);
+			assert!(!click.release(first_up));
+			click.press(2, second_down);
+			assert_eq!(
+				click.release(second_up),
+				first_down && first_up && second_down && second_up
+			);
+			assert!(!click.release(true));
+		}
+	}
 
 	#[test]
 	fn coalesce_motion_and_preserve_button_boundaries() {

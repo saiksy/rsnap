@@ -15,7 +15,7 @@ use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSWindow};
 use objc2_core_foundation::{CFRetained, CGPoint};
 use objc2_core_graphics::{
-	CGDisplayBounds, CGEvent, CGEventFilterMask, CGEventSource, CGEventSourceStateID,
+	CGDisplayBounds, CGEvent, CGEventField, CGEventFilterMask, CGEventSource, CGEventSourceStateID,
 	CGEventSuppressionState, CGEventTapLocation, CGEventType, CGMainDisplayID, CGMouseButton,
 	CGScrollEventUnit, CGWarpMouseCursorPosition, kCGEventFilterMaskPermitAllEvents,
 };
@@ -66,6 +66,23 @@ pub(super) fn mouse() -> Result<()> {
 			wait(20);
 			post(CGEventType::LeftMouseUp, first)?;
 		},
+		Ok("double-click") =>
+			for count in 1..=2 {
+				for kind in [CGEventType::LeftMouseDown, CGEventType::LeftMouseUp] {
+					wait(30);
+
+					let event =
+						CGEvent::new_mouse_event(Some(&source), kind, first, CGMouseButton::Left)
+							.ok_or("Cannot create a mouse event")?;
+
+					CGEvent::set_integer_value_field(
+						Some(&event),
+						CGEventField::MouseEventClickState,
+						count,
+					);
+					CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
+				}
+			},
 		Ok("release-primary") => post(CGEventType::LeftMouseUp, first)?,
 		Ok("waypoints") =>
 			for _ in 0..number("PATH_CYCLES", 2) {

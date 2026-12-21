@@ -14,8 +14,8 @@ use crate::macos::{
 };
 use rsnap_capture_core::{GlobalRect, MonitorRect, ToolbarItemKind, ToolbarItemModel};
 
-pub(in crate::macos) const TOOLBAR_HEIGHT: f32 = 30.;
-pub(in crate::macos) const BUTTON_PITCH: f32 = 28. * SCALE;
+pub(in crate::macos) const TOOLBAR_HEIGHT: f32 = 34.;
+pub(in crate::macos) const BUTTON_PITCH: f32 = 28.;
 pub(in crate::macos) const EXPANDED_HEIGHT: f32 = TOOLBAR_HEIGHT * 2.;
 pub(in crate::macos) const HALO: [(f32, u32, u32, f32); 3] = [
 	(13., 0x00000033, 0x0000005c, 3.5),
@@ -23,8 +23,7 @@ pub(in crate::macos) const HALO: [(f32, u32, u32, f32); 3] = [
 	(3.2, 0xe8fdfff2, 0, 0.),
 ];
 
-pub(super) const SCALE: f32 = TOOLBAR_HEIGHT / 34.;
-pub(super) const BUTTON_SIDE: f32 = 20.;
+pub(super) const BUTTON_SIDE: f32 = 24.;
 pub(super) const BUTTON_GAP: f32 = BUTTON_PITCH - BUTTON_SIDE;
 
 // Keep the AppKit glyphs and GPUI click targets in the same order.
@@ -168,7 +167,7 @@ impl Overlay {
 	pub(super) fn toolbar_layout(&self, r: GlobalRect, scrolling: bool) -> (Frame, bool) {
 		let m = self.frame.monitor;
 		let count = self.buttons().count() as f32;
-		let width = 20. * SCALE + count * BUTTON_PITCH;
+		let width = 20. + count * BUTTON_PITCH;
 		let height = if !scrolling && self.style_tool().is_some() {
 			EXPANDED_HEIGHT
 		} else {
@@ -352,8 +351,10 @@ impl Overlay {
 					.rounded(gpui::px(6.))
 					.when(selected && enabled, |d| d.bg(selected_background(dark)))
 					.when(separator, |d| {
-						d.relative()
-							.child(frame((-(gap + 0.5) / 2., 4., 0.5, 12.)).bg(ink(dark, 54)))
+						d.relative().child(
+							frame((-(gap + 0.5) / 2., (side - 12.) / 2., 0.5, 12.))
+								.bg(ink(dark, 54)),
+						)
 					})
 					.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 					.when(enabled, |d| {
@@ -532,8 +533,8 @@ fn toolbar_position(
 	screen: f32,
 	prefer_top: bool,
 ) -> (f32, bool) {
-	let above = top - height - 10. * SCALE;
-	let below = bottom + 10. * SCALE;
+	let above = top - height - 10.;
+	let below = bottom + 10.;
 	let limit = (screen - height - 10.).max(10.);
 
 	if above >= 10. && (prefer_top || below > limit) {
@@ -549,10 +550,7 @@ fn toolbar_position(
 
 #[cfg(test)]
 mod tests {
-	use crate::macos::{
-		foreground,
-		overlay::chrome::{self, SCALE},
-	};
+	use crate::macos::{foreground, overlay::chrome};
 	use rsnap_capture_core::{GlobalPoint, MonitorRect};
 
 	#[test]
@@ -573,7 +571,7 @@ mod tests {
 
 	#[test]
 	fn toolbar_prefers_the_configured_side_and_keeps_both_rows_on_screen() {
-		let gap = 10. * SCALE;
+		let gap = 10.;
 
 		for height in [chrome::TOOLBAR_HEIGHT, chrome::EXPANDED_HEIGHT] {
 			let above = (140. - height - gap, true);
@@ -591,12 +589,17 @@ mod tests {
 		}
 
 		// A single row fits below, but opening the style controls needs the space above.
-		assert_eq!(chrome::toolbar_position(140., 550., 30., 600., false), (550. + gap, false));
+		let bottom = 590. - gap - chrome::TOOLBAR_HEIGHT;
+
+		assert_eq!(
+			chrome::toolbar_position(140., bottom, chrome::TOOLBAR_HEIGHT, 600., false),
+			(bottom + gap, false)
+		);
 
 		let expanded = chrome::EXPANDED_HEIGHT;
 
 		assert_eq!(
-			chrome::toolbar_position(140., 550., expanded, 600., false),
+			chrome::toolbar_position(140., bottom, expanded, 600., false),
 			(140. - expanded - gap, true)
 		);
 	}

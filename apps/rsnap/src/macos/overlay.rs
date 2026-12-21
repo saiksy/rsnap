@@ -90,6 +90,7 @@ pub(super) struct Overlay {
 	transform: Option<FrozenSelectionTransformInput>,
 	input: Option<platform::DragInput>,
 	pending_pointer: Rc<PendingPointer>,
+	copy_click: pointer::CopyClick,
 	material: Option<super::material::Material>,
 	#[cfg(feature = "hud-bench")]
 	halo_only: bool,
@@ -151,6 +152,7 @@ impl Overlay {
 			window_shape: None,
 			input: None,
 			pending_pointer: Default::default(),
+			copy_click: Default::default(),
 			material: None,
 			editor: None,
 			review: Default::default(),

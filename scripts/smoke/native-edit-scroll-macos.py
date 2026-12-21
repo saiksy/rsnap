@@ -38,8 +38,7 @@ def mouse(probe, mode, x, y):
 
 
 def toolbar_buttons(x, width):
-    scale = 30/34
-    pitch = 28*scale
+    pitch = 28
     center = x+width/2
     return {tool: center+(i-(len(TOOLS)-1)/2)*pitch for i,tool in enumerate(TOOLS)}
 
@@ -107,7 +106,7 @@ def exercise(app, probe, tmp, processes, prefs, scroll_only, scroll_anywhere, ar
     (w, h, scale), events, process = edge.start_session(app, processes, prefs, ["scroll-background"], probe, record_fixture)
     scale = int(scale)
     x, y, width, height = min(252, max(0, int(w)-528)) + 40, 140, 360, 240
-    button_y = y + height + 10 * (30 / 34) + 15
+    button_y = y + height + 10 + 17
     seq = 0
 
     def key(command):
@@ -160,7 +159,7 @@ def exercise(app, probe, tmp, processes, prefs, scroll_only, scroll_anywhere, ar
         mouse(probe, "click-point", tools[tool], button_y)
 
     def option(column):
-        mouse(probe, "click-point", tools[TOOLS[column]], button_y + 30)
+        mouse(probe, "click-point", tools[TOOLS[column]], button_y + 34)
 
     def require_stroke(tool, bounds):
         left, top, right, bottom = [v / scale for v in bounds]
@@ -197,7 +196,7 @@ def exercise(app, probe, tmp, processes, prefs, scroll_only, scroll_anywhere, ar
             edge.drag(probe,(x+76,y+60),(x+275,y+161))
         if artifacts and name not in ("Undo", "Redo"):
             sleep(0.25)
-            subprocess.run(["/usr/sbin/screencapture", "-x", f"-R{x-20},{y+height},400,84",
+            subprocess.run(["/usr/sbin/screencapture", "-x", f"-R{x-50},{y+height},460,84",
                             tmp / f"{name.lower()}-toolbar.png"], check=True)
             if name == "Mosaic":
                 subprocess.run(["/usr/sbin/screencapture", "-x", f"-R{x-20},{y-20},400,355",
@@ -253,6 +252,11 @@ def exercise(app, probe, tmp, processes, prefs, scroll_only, scroll_anywhere, ar
         print(f"PASS {name}",flush=True)
 
     if not scroll_only:
+        cap = freeze()
+        mouse(probe, "double-click", center_x, center_y)
+        edge.await_match(events, rf"captureID={cap} event=capture\.export success=true")
+        edge.await_match(events, rf"captureID={cap} event=capture\.teardown ")
+        print("PASS double-click copied the selection and closed the overlay", flush=True)
         cap = freeze()
     # A single shortcut or toolbar click must keep the full overlay and start
     # stitching. Only the method of delivering wheel events depends on access.

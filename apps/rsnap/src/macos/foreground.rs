@@ -187,7 +187,6 @@ impl Chrome {
 		let Some(g) = NSGraphicsContext::currentContext() else { return };
 		let cg = g.CGContext();
 		let row = f64::from(TOOLBAR_HEIGHT);
-		let scale = row / 34.;
 		let pitch = f64::from(BUTTON_PITCH);
 		let start = w * 0.5 - (items.len() - 1) as f64 * pitch * 0.5;
 		let center_y = if above { row * 0.5 } else { h - row * 0.5 };
@@ -195,7 +194,7 @@ impl Chrome {
 		for (i, &(glyph, selected, enabled)) in items.iter().enumerate() {
 			let font = NSFont::fontWithName_size(
 				&NSString::from_str(if selected { "Phosphor-Fill" } else { "Phosphor" }),
-				18. * scale,
+				20.,
 			);
 			let Some(font) = font else { continue };
 			let opacity = if !enabled {

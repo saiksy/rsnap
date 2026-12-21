@@ -398,14 +398,17 @@ mod tests {
 	use objc2_core_graphics::{CGPath, CGRectContainsPoint};
 	use objc2_foundation::NSPoint;
 
-	use crate::macos::selection::{self, LiveShade, Selection};
+	use crate::macos::{
+		overlay::chrome::{EXPANDED_HEIGHT, TOOLBAR_HEIGHT},
+		selection::{self, LiveShade, Selection},
+	};
 
 	#[test]
 	fn full_height_badge_clears_the_inset_toolbar() {
 		let screen = selection::rect(0., 0., 1_440., 900.);
 
-		for height in [30., f64::from(crate::macos::overlay::chrome::EXPANDED_HEIGHT)] {
-			let glass = selection::rect(550., 10., 340., height);
+		for height in [TOOLBAR_HEIGHT, EXPANDED_HEIGHT] {
+			let glass = selection::rect(500., 10., 440., f64::from(height));
 			let selected = Selection {
 				rect: selection::rect(500., 0., 440., 900.),
 				glass: Some(glass),

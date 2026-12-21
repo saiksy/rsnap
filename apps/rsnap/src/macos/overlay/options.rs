@@ -166,6 +166,7 @@ impl Overlay {
 		let (_, min, max) = size_range(tool);
 		let button = |plus: bool| {
 			let enabled = if plus { value < max } else { value > min };
+			let center = BUTTON_SIDE / 2.;
 			let symbol = chrome::ink(dark, if enabled { 225 } else { 65 });
 
 			gpui::div()
@@ -173,9 +174,15 @@ impl Overlay {
 				.relative()
 				.size(gpui::px(BUTTON_SIDE))
 				.rounded(gpui::px(6.))
-				.child(chrome::frame((5.5, 9.25, 9., 1.5)).rounded_full().bg(symbol))
+				.child(
+					chrome::frame((center - 5., center - 0.75, 10., 1.5)).rounded_full().bg(symbol),
+				)
 				.when(plus, |d| {
-					d.child(chrome::frame((9.25, 5.5, 1.5, 9.)).rounded_full().bg(symbol))
+					d.child(
+						chrome::frame((center - 0.75, center - 5., 1.5, 10.))
+							.rounded_full()
+							.bg(symbol),
+					)
 				})
 				.when(enabled, |d| {
 					d.hover(|s| s.bg(chrome::ink(dark, 26)))
@@ -197,7 +204,7 @@ impl Overlay {
 		};
 		let center = gpui::div()
 			.w(gpui::px(value_width))
-			.h(gpui::px(20.))
+			.h(gpui::px(BUTTON_SIDE))
 			.flex()
 			.items_center()
 			.justify_center()

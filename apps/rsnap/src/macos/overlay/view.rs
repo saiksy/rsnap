@@ -62,25 +62,30 @@ impl Overlay {
 			.on_mouse_down(
 				MouseButton::Left,
 				cx.listener(|this, e: &MouseDownEvent, w, cx| {
+					this.copy_click.press(e.click_count, this.copy_target(e.position, w));
 					this.pointer_event(e.position, Phase::Down, w, cx)
 				}),
 			)
 			.on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, w, cx| {
-				this.pointer_event(
-					e.position,
-					if e.pressed_button == Some(MouseButton::Left) {
-						Phase::Drag
-					} else {
-						Phase::Move
-					},
-					w,
-					cx,
-				)
+				let phase = if e.pressed_button == Some(MouseButton::Left) {
+					this.copy_click = Default::default();
+					Phase::Drag
+				} else {
+					Phase::Move
+				};
+
+				this.pointer_event(e.position, phase, w, cx)
 			}))
 			.on_mouse_up(
 				MouseButton::Left,
 				cx.listener(|this, e: &MouseUpEvent, w, cx| {
-					this.pointer_event(e.position, Phase::Up, w, cx)
+					let copy = this.copy_click.release(this.copy_target(e.position, w));
+
+					this.pointer_event(e.position, Phase::Up, w, cx);
+
+					if copy {
+						this.dispatch(HostEvent::CopyRequested, w, cx);
+					}
 				}),
 			)
 	}
