@@ -10,6 +10,7 @@ use objc2_app_kit::{
 	NSView,
 };
 use objc2_foundation::{NSDictionary, NSPoint, NSRect, NSSize, NSString};
+use serde::{Deserialize, Serialize};
 
 use crate::macos::{
 	selection,
@@ -22,13 +23,15 @@ use crate::macos::{
 objc2::define_class!(
 	#[unsafe(super(NSSegmentedControl))]
 	#[name = "RsnapSegments"]
-	#[ivars=Face]
+	#[ivars = Face]
 	pub(super) struct Segments;
 	impl Segments {
 		#[unsafe(method(keyDown:))]
 		fn key_down(&self, event: &NSEvent) {
-			let modified = NSEventModifierFlags::Command | NSEventModifierFlags::Control
-				| NSEventModifierFlags::Option | NSEventModifierFlags::Shift;
+			let modified = NSEventModifierFlags::Command
+				| NSEventModifierFlags::Control
+				| NSEventModifierFlags::Option
+				| NSEventModifierFlags::Shift;
 			let arrow = match event.keyCode() {
 				123 => -1, // Left arrow
 				124 => 1,  // Right arrow
@@ -36,14 +39,18 @@ objc2::define_class!(
 			};
 
 			if arrow == 0 || event.modifierFlags().intersects(modified) {
-				unsafe { let _: () = objc2::msg_send![super(self), keyDown: event]; }
+				unsafe {
+					let _: () = objc2::msg_send![super(self), keyDown: event];
+				}
 				return;
 			}
 
 			let next = self.selectedSegment() + arrow;
 			if self.isEnabled() && (0..self.segmentCount()).contains(&next) {
 				self.setSelectedSegment(next);
-				unsafe { self.sendAction_to(self.action(), self.target().as_deref()); }
+				unsafe {
+					self.sendAction_to(self.action(), self.target().as_deref());
+				}
 			}
 		}
 	}
@@ -51,7 +58,7 @@ objc2::define_class!(
 
 objc2::define_class!(
 	#[unsafe(super(NSSegmentedCell))]
-	#[name="RsnapSegmentCell"]
+	#[name = "RsnapSegmentCell"]
 	struct SegmentCell;
 	impl SegmentCell {
 		#[unsafe(method(drawWithFrame:inView:))]
@@ -64,6 +71,67 @@ objc2::define_class!(
 );
 
 const HEIGHT: f64 = CONTROL_HEIGHT as f64;
+
+// Give NSH the final width before it positions the control. Reporting the size
+// after AppKit mounts it leaves the first frame outside the row.
+#[derive(Deserialize, Serialize)]
+pub(super) struct Label {
+	title: String,
+	width: f64,
+	height: f64,
+	slot: f64,
+}
+impl Label {
+	pub fn measure(choices: Choices) -> Vec<Self> {
+		let font = NSFont::systemFontOfSize(BODY.into());
+		let attrs =
+			unsafe { NSDictionary::from_slices(&[NSFontAttributeName], &[&*font as &AnyObject]) };
+
+		choices
+			.iter()
+			.map(|(_, label)| {
+				let title = label();
+				let size = unsafe { NSString::from_str(title).sizeWithAttributes(Some(&attrs)) };
+
+				Self {
+					title: title.into(),
+					width: size.width,
+					height: size.height,
+					slot: (size.width.ceil() + 16.).max(34.),
+				}
+			})
+			.collect()
+	}
+
+	pub fn segment_width(&self) -> f64 {
+		self.slot
+	}
+
+	pub fn paired_width(options: Choices, minimum: f64) -> f64 {
+		Self::measure(options).iter().map(|label| label.slot * 2.).fold(minimum, f64::max)
+	}
+
+	// Expand hit areas, never glyph metrics. Prefer equal segments where every
+	// translation fits. Otherwise distribute the spare space across the row.
+	pub fn in_column(options: Choices, width: f64) -> Vec<Self> {
+		let mut labels = Self::measure(options);
+		let natural = labels.iter().map(Self::segment_width).sum::<f64>();
+		let count = labels.len() as f64;
+
+		if width > natural {
+			let equal = labels.iter().all(|label| label.slot * count <= width);
+			let spare = if equal { width } else { width - natural };
+
+			for (i, label) in labels.iter_mut().enumerate() {
+				let edge = |index: usize| (index as f64 * spare / count).round();
+
+				label.slot = if equal { 0. } else { label.slot } + edge(i + 1) - edge(i);
+			}
+		}
+
+		labels
+	}
+}
 
 pub(super) struct Face {
 	items: Vec<Item>,
@@ -142,17 +210,15 @@ impl Segments {
 		}
 	}
 
-	pub fn new(choices: Choices, index: usize, mtm: MainThreadMarker) -> Retained<Self> {
+	pub fn new(choices: &[Label], index: usize, mtm: MainThreadMarker) -> Retained<Self> {
 		let font = NSFont::systemFontOfSize(BODY.into());
-		let attrs =
-			unsafe { NSDictionary::from_slices(&[NSFontAttributeName], &[&*font as &AnyObject]) };
 		let mut left = 0.;
 		let items = choices
 			.iter()
-			.map(|&(_, label)| {
-				let title = NSString::from_str(label());
-				let text = unsafe { title.sizeWithAttributes(Some(&attrs)) };
-				let width = (text.width.ceil() + 16.).max(34.);
+			.map(|label| {
+				let title = NSString::from_str(&label.title);
+				let text = NSSize::new(label.width, label.height);
+				let width = label.segment_width();
 				let item = Item { title, text, left, width };
 
 				left += width;
@@ -186,7 +252,7 @@ impl Segments {
 		control
 	}
 
-	pub fn update(&self, position: f32, dark: bool, enabled: bool) -> (f32, f32) {
+	pub fn update(&self, position: f32, dark: bool, enabled: bool) {
 		let state = self.ivars();
 		let previous = (
 			state.position.replace(position),
@@ -197,9 +263,5 @@ impl Segments {
 		if previous != (position, dark, enabled) {
 			NSView::setNeedsDisplay(self, true);
 		}
-
-		let size = self.frame().size;
-
-		(size.width as f32, HEIGHT as f32)
 	}
 }

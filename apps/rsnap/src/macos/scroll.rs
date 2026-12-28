@@ -8,15 +8,16 @@ use std::{
 };
 
 use async_channel::{Receiver, Sender};
-use gpui::{Task, Window};
 use image::RgbaImage;
+use objc2_app_kit::NSView;
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::CGImage;
-use smol::{Timer, future};
+use smol::{Task, Timer, future};
 
 use crate::macos::{
 	capture::{self, HdrRegion},
-	hdr, material,
+	hdr,
+	material::Frame,
 	stream::{Latest, LiveFeed},
 };
 use input::Source;
@@ -41,7 +42,7 @@ impl ScrollImages {
 				.and_then(|pixels| pixels.crop(crop))
 				.ok_or("Cannot read the selected area.")?;
 
-			Sample { image: image.into_image(), native: None }
+			Sample { image: image.into_image(), native: None, backdrop_changed: false }
 		};
 		let sdr = ScrollStitchSession::new(first.image, 192).map_err(|e| e.to_string())?;
 
@@ -74,6 +75,7 @@ impl ScrollImages {
 }
 
 pub(super) struct ScrollCapture {
+	pub region: RectPoints,
 	pub stitcher: Arc<Mutex<ScrollImages>>,
 	pub preview: Preview,
 	pub hint: Hint,
@@ -81,17 +83,23 @@ pub(super) struct ScrollCapture {
 	pub input: input::WheelInput,
 }
 impl ScrollCapture {
+	pub fn aligned(&self) -> bool {
+		self.preview.aligned && self.hint != Hint::SourceChanged
+	}
+
 	pub fn begin(
 		stitcher: ScrollImages,
 		selection: GlobalRect,
-		toolbar: material::Frame,
+		region: RectPoints,
+		toolbar: Frame,
 		monitor: MonitorRect,
-		w: &Window,
+		w: &NSView,
 	) -> Result<Self, &'static str> {
-		let preview = Preview::new(&stitcher.sdr);
+		let preview = Preview::new(&stitcher.sdr)?;
 		let input = input::WheelInput::begin(w, selection, toolbar, monitor)?;
 
 		Ok(Self {
+			region,
 			preview,
 			hint: Hint::Quiet,
 			hint_timer: None,
@@ -103,25 +111,29 @@ impl ScrollCapture {
 
 #[derive(Clone)]
 pub(super) struct Preview {
-	pub image: Arc<gpui::RenderImage>,
+	pub image: CFRetained<CGImage>,
 	pub dimensions: (u32, u32),
-	pub gap: bool,
-	pub top: i32,
+	pub aligned: bool,
+	pub top: u32,
+	pub viewport_height: u32,
 }
 impl Preview {
-	fn new(stitcher: &ScrollStitchSession) -> Self {
-		let mut image = stitcher.preview().clone();
+	pub fn selected_dimensions(&self, annotated_end: u32) -> (u32, u32) {
+		let (width, rows) = self.dimensions;
 
-		for pixel in image.pixels_mut() {
-			pixel.0.swap(0, 2);
-		}
+		(width, (self.top + self.viewport_height).max(annotated_end).min(rows))
+	}
 
-		Self {
-			image: Arc::new(gpui::RenderImage::new([image::Frame::new(image)])),
+	fn new(stitcher: &ScrollStitchSession) -> Result<Self, &'static str> {
+		let top = stitcher.current_viewport_top_y() as u32;
+
+		Ok(Self {
+			image: hdr::sdr_layer(stitcher.preview()).map_err(|_| "Invalid scroll preview")?,
 			dimensions: stitcher.export().dimensions(),
-			gap: stitcher.overlap_missing(),
-			top: stitcher.current_viewport_top_y(),
-		}
+			aligned: stitcher.viewport_aligned(),
+			top,
+			viewport_height: stitcher.viewport_end() - top,
+		})
 	}
 }
 
@@ -154,15 +166,18 @@ impl ScrollFrames {
 			}) else {
 				continue;
 			};
+			let backdrop_changed = last_backdrop != backdrop;
+			let selection_changed = last_signal != Some(signal);
 
-			// Glass follows the underlying window, including when only the area
-			// outside the crop changed or a seam cannot yet be verified.
-			if last_backdrop != backdrop {
-				last_backdrop = backdrop;
+			last_backdrop = backdrop;
 
+			// A moving SDR sample will refresh the glass after registration.
+			// Do not repaint the previous position first. An independent change
+			// under the toolbar must not wait for a move or a separate HDR still.
+			if backdrop_changed && (!selection_changed || self.hdr_region.is_some()) {
 				let _ = updates.try_send(Update::Backdrop);
 			}
-			if last_signal == Some(signal) {
+			if !selection_changed {
 				continue;
 			}
 			if self.source.is_some_and(|source| !source.aligned()) {
@@ -178,7 +193,7 @@ impl ScrollFrames {
 			} else {
 				let Some(image) = pixels.crop(crop) else { continue };
 
-				Sample { image: image.into_image(), native: None }
+				Sample { image: image.into_image(), native: None, backdrop_changed }
 			};
 
 			last_signal = Some(signal);
@@ -193,6 +208,7 @@ impl ScrollFrames {
 struct Sample {
 	image: RgbaImage,
 	native: Option<CFRetained<CGImage>>,
+	backdrop_changed: bool,
 }
 impl Sample {
 	async fn enqueue(self, samples: &Sender<Self>, finishing: bool) -> bool {
@@ -212,7 +228,7 @@ impl Sample {
 			.await?;
 		let image = capture::draw_rgba(&native)?;
 
-		Ok(Self { image, native: Some(native) })
+		Ok(Self { image, native: Some(native), backdrop_changed: false })
 	}
 }
 
@@ -238,6 +254,46 @@ pub(super) enum Update {
 	SourceChanged,
 }
 
+pub(super) fn waiting_message(elapsed: Duration) -> Option<String> {
+	let seconds = elapsed.as_secs();
+
+	(seconds > 0).then(|| {
+		format!(
+			"{}  {}:{:02}  ·  {}",
+			t!("Waiting for macOS to capture the screen…"),
+			seconds / 60,
+			seconds % 60,
+			t!("Esc to cancel")
+		)
+	})
+}
+
+/// Keep the original request alive through slow ScreenCaptureKit startup.
+/// Only its first usable frame permits wheel input and stitching.
+pub(super) async fn wait_for_start<T>(
+	start: Instant,
+	open: impl Future<Output = T>,
+	mut progress: impl FnMut(Duration),
+) -> Option<T> {
+	let timeout = async {
+		let mut elapsed = Duration::ZERO;
+
+		loop {
+			Timer::at(start + Duration::from_secs(elapsed.as_secs() + 1)).await;
+
+			elapsed = start.elapsed();
+
+			if elapsed >= Duration::from_secs(60) {
+				return None;
+			}
+
+			progress(elapsed);
+		}
+	};
+
+	future::or(async { Some(open.await) }, timeout).await
+}
+
 pub(super) async fn observe(
 	frames: ScrollFrames,
 	stitcher: Arc<Mutex<ScrollImages>>,
@@ -252,8 +308,11 @@ pub(super) async fn observe(
 	let (tx, samples) = async_channel::bounded(depth);
 	let wake = frames.wake.clone();
 	let _reader = smol::spawn(frames.read(crop, tx, updates.clone()));
+	// Image registration can exceed one refresh interval on a Retina display.
+	// Keep the stream reader free to crop the next overlap while it runs.
+	let output = updates.clone();
 
-	register_samples(samples, stitcher, preview, &updates).await;
+	smol::unblock(move || register_samples(samples, stitcher, preview, &output)).await;
 
 	if !wake.is_closed() {
 		let _ = updates.force_send(Update::SourceChanged);
@@ -292,37 +351,40 @@ fn selection_signature(
 	Some(hash)
 }
 
-async fn register_samples(
+fn register_samples(
 	samples: Receiver<Sample>,
 	stitcher: Arc<Mutex<ScrollImages>>,
 	mut preview: Preview,
 	updates: &Sender<Update>,
 ) {
-	let mut published = Instant::now();
-
-	while let Ok(sample) = samples.recv().await {
+	while let Ok(sample) = samples.recv_blocking() {
 		let Ok(mut images) = stitcher.lock() else { break };
+		let backdrop_changed = sample.backdrop_changed;
 
 		images.register(sample);
 
 		let sdr = &images.sdr;
 
-		// Coalesce thumbnail work when behind, never the last update of a gesture.
-		if !samples.is_empty() && published.elapsed() < Duration::from_millis(33) {
-			continue;
-		}
 		if preview.dimensions != sdr.export().dimensions() {
-			preview = Preview::new(sdr);
-		} else if preview.gap != sdr.overlap_missing()
-			|| preview.top != sdr.current_viewport_top_y()
+			// Render one immutable thumbnail for the latest registered page.
+			// Scrolling back only changes the visible rows of this image.
+			let Ok(next) = Preview::new(sdr) else { break };
+
+			preview = next;
+		} else if preview.aligned != sdr.viewport_aligned()
+			|| preview.top != sdr.current_viewport_top_y() as u32
 		{
-			preview.gap = sdr.overlap_missing();
-			preview.top = sdr.current_viewport_top_y();
+			preview.aligned = sdr.viewport_aligned();
+			preview.top = sdr.current_viewport_top_y() as u32;
 		} else {
+			if backdrop_changed {
+				// An unchanged or unverified seam can still have new glass pixels.
+				// Never evict a queued position to report a background change.
+				let _ = updates.try_send(Update::Backdrop);
+			}
+
 			continue;
 		}
-
-		published = Instant::now();
 
 		let _ = updates.force_send(Update::Preview(preview.clone()));
 	}
@@ -330,13 +392,124 @@ async fn register_samples(
 
 #[cfg(test)]
 mod tests {
-	use std::sync::{Arc, Mutex};
+	use std::{
+		sync::{Arc, Mutex},
+		time::{Duration, Instant},
+	};
 
 	use image::{Rgba, RgbaImage, imageops};
 	use smol::future;
 
 	use crate::macos::scroll::{self, Preview, Sample, ScrollImages, Update};
-	use rsnap_capture_core::ScrollStitchSession;
+	use rsnap_capture_core::{ScrollStitchSession, scroll_stitching};
+
+	#[test]
+	fn a_slow_start_waits_for_the_original_stream() {
+		let start = Instant::now() - Duration::from_secs(42);
+		let (tx, rx) = async_channel::bounded(1);
+		let ready = smol::block_on(scroll::wait_for_start(start, rx.recv(), |elapsed| {
+			assert!(elapsed >= Duration::from_secs(42));
+			assert!(scroll::waiting_message(elapsed).is_some());
+
+			tx.try_send("first frame").unwrap();
+		}));
+
+		assert_eq!(ready, Some(Ok("first frame")));
+	}
+
+	#[test]
+	fn a_stalled_start_times_out_without_an_image() {
+		let start = Instant::now() - Duration::from_secs(60);
+		let ready = smol::block_on(scroll::wait_for_start(start, future::pending::<()>(), |_| {
+			panic!("deadline passed");
+		}));
+
+		assert_eq!(ready, None);
+	}
+
+	#[test]
+	fn a_fast_result_never_shows_the_wait_message() {
+		assert!(scroll::waiting_message(Duration::ZERO).is_none());
+
+		for result in [Ok(()), Err("permission denied")] {
+			let ready =
+				smol::block_on(scroll::wait_for_start(Instant::now(), async { result }, |_| {
+					panic!("unexpected progress");
+				}));
+
+			assert_eq!(ready, Some(result));
+		}
+	}
+
+	#[test]
+	fn rewind_keeps_the_badge_and_the_preview_on_the_exported_rows() {
+		let page = RgbaImage::from_fn(256, 700, |x, y| {
+			Rgba([(x * 17 + y * 57) as u8, (x ^ y) as u8, (y / 3) as u8, 255])
+		});
+		let frame = |y| imageops::crop_imm(&page, 0, y, 256, 240).to_image();
+		let mut sdr = ScrollStitchSession::new(frame(0), 71).unwrap();
+
+		for y in [121, 237, 351, 237, 121, 0, 117, 238, 351, 402] {
+			sdr.observe(frame(y)).unwrap();
+
+			let preview = Preview::new(&sdr).unwrap();
+
+			for mark in [0, 391, 720] {
+				let dimensions = preview.selected_dimensions(mark);
+				let image = sdr.selected_snapshot(mark);
+				let direct = ScrollStitchSession::new(image.as_image().clone(), 71).unwrap();
+				let rows = scroll_stitching::preview_height(dimensions.1, 71, dimensions.0);
+
+				assert_eq!(dimensions, image.as_image().dimensions());
+				assert_eq!(dimensions.1, (y + 240).max(mark).min(sdr.export().height()));
+				assert_eq!(rows, direct.preview().height());
+				assert!(
+					imageops::crop_imm(sdr.preview(), 0, 0, 71, rows).to_image()
+						== *direct.preview()
+				);
+			}
+		}
+	}
+
+	#[test]
+	fn a_backdrop_change_never_replaces_a_scroll_position() {
+		let page = RgbaImage::from_fn(256, 360, |x, y| {
+			Rgba([(x * 17 + y * 57) as u8, (x ^ y) as u8, (y / 3) as u8, 255])
+		});
+		let frame = |y| imageops::crop_imm(&page, 0, y, 256, 240).to_image();
+		let sdr = ScrollStitchSession::new(frame(0), 64).unwrap();
+		let preview = Preview::new(&sdr).unwrap();
+		let images = Arc::new(Mutex::new(ScrollImages { sdr, hdr: None }));
+		let (updates, result) = async_channel::bounded(1);
+		let (tx, samples) = async_channel::unbounded();
+
+		for _ in 0..2 {
+			tx.try_send(Sample { image: frame(120), native: None, backdrop_changed: true })
+				.unwrap();
+		}
+
+		drop(tx);
+
+		scroll::register_samples(samples, images.clone(), preview, &updates);
+
+		let Update::Preview(preview) = result.try_recv().unwrap() else {
+			panic!("backdrop lost the confirmed position");
+		};
+
+		assert_eq!(preview.top, 120);
+
+		for backdrop_changed in [false, true] {
+			let (tx, samples) = async_channel::bounded(1);
+
+			tx.try_send(Sample { image: frame(120), native: None, backdrop_changed }).unwrap();
+
+			drop(tx);
+
+			scroll::register_samples(samples, images.clone(), preview.clone(), &updates);
+
+			assert_eq!(matches!(result.try_recv(), Ok(Update::Backdrop)), backdrop_changed);
+		}
+	}
 
 	#[test]
 	fn finishing_drains_the_last_frame_without_losing_the_queued_overlap() {
@@ -347,7 +520,7 @@ mod tests {
 		});
 		let viewport = |y| imageops::crop_imm(&page, 0, y, 256, 240).to_image();
 		let sdr = ScrollStitchSession::new(viewport(0), 64).unwrap();
-		let preview = Preview::new(&sdr);
+		let preview = Preview::new(&sdr).unwrap();
 		let stitcher = Arc::new(Mutex::new(ScrollImages { sdr, hdr: None }));
 		let (updates, result) = async_channel::bounded(1);
 		let (tx, samples) = async_channel::bounded(1);
@@ -355,22 +528,26 @@ mod tests {
 
 		// The final viewport has no overlap with the initial one. It needs the
 		// intermediate sample that is already waiting in the full queue.
-		assert!(tx.try_send(Sample { image: viewport(130), native: None }).is_ok());
+		assert!(
+			tx.try_send(Sample { image: viewport(130), native: None, backdrop_changed: true })
+				.is_ok()
+		);
 
 		signal.try_send(()).unwrap();
 		wake.close();
 
-		let last = Sample { image: viewport(260), native: None };
+		let last = Sample { image: viewport(260), native: None, backdrop_changed: true };
 		let reader = async move {
 			wake.recv().await.unwrap();
 
 			assert!(last.enqueue(&tx, wake.is_closed()).await);
 			assert!(wake.recv().await.is_err());
 		};
+		let images = stitcher.clone();
 
 		smol::block_on(future::zip(
 			reader,
-			scroll::register_samples(samples, stitcher.clone(), preview, &updates),
+			smol::unblock(move || scroll::register_samples(samples, images, preview, &updates)),
 		));
 
 		assert_eq!(stitcher.lock().unwrap().sdr.export_snapshot().as_image(), &page);

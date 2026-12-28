@@ -1,4 +1,4 @@
-//! Native views compose the desktop, selection, and glass under GPUI's input surface.
+//! Native views compose the desktop, selection, and glass under the capture canvas.
 #[cfg(any(debug_assertions, feature = "hud-bench"))] pub(super) mod verify;
 #[cfg(any(debug_assertions, feature = "hud-bench"))] pub(super) mod window_test;
 
@@ -8,11 +8,10 @@ mod viewport;
 
 pub(super) use classic::ClassicStyle;
 
-pub(in crate::macos) use live::sampling_halo_rings;
-
 use std::cell::RefCell;
 
-use gpui::{Hsla, Window};
+use image::imageops;
+use nsh_core::color::{self, Hsla};
 use objc2::{
 	AnyThread as _, MainThreadMarker, MainThreadOnly,
 	rc::{Allocated, Retained},
@@ -27,7 +26,7 @@ use objc2_core_graphics::{CGImage, CGRectOffset, CGRectUnion};
 use objc2_foundation::{NSRect, NSString, NSUserDefaults};
 
 use crate::macos::{
-	hdr, platform,
+	capture, hdr, platform,
 	selection::{self, SelectionView},
 	stream::ScreenPixels,
 };
@@ -37,8 +36,40 @@ pub(super) type Frame = (f32, f32, f32, f32);
 
 pub(super) enum Backdrop<'a> {
 	Live,
-	Frozen,
-	Scrolling(&'a CGImage, Option<ScreenPixels>),
+	Frozen(&'a CGImage),
+	Scrolling(&'a CGImage, Option<(ScreenPixels, RectPoints)>),
+}
+
+// Read the same material and tint for the capture surfaces and the settings sample.
+pub(super) struct OverlayStyle {
+	pub classic: Option<ClassicStyle>,
+	pub liquid: bool,
+	pub clear: bool,
+	pub tint: Hsla,
+	pub strength: f64,
+}
+impl OverlayStyle {
+	pub fn read() -> Self {
+		let enabled = flag("hudGlassEnabled", true);
+		let liquid = enabled && liquid_glass_class().is_some() && prefers_liquid_glass();
+		let clear = platform::preference("liquidGlassStyle").as_deref() != Some("regular");
+		let (h, s, v, t) = (
+			number("hudTintHue", 0.6399985),
+			number("hudTintSaturation", 0.991548),
+			number("hudTintBrightness", 0.574993),
+			tint_strength(),
+		);
+		let l = v * (1. - s * 0.5);
+		let sat = if l <= 0. || l >= 1. { 0. } else { (v - l) / l.min(1. - l) };
+		let tint = color::hsla(h as f32, sat as f32, l as f32, 1.);
+		let classic = (enabled && !liquid).then(ClassicStyle::read);
+
+		Self { classic, liquid, clear, tint, strength: t }
+	}
+
+	pub fn liquid_tint_alpha(&self) -> Option<f64> {
+		(self.strength > 0.).then_some(self.strength * if self.clear { 0.38 } else { 0.12 })
+	}
 }
 
 pub(super) struct Material {
@@ -51,60 +82,48 @@ pub(super) struct Material {
 	pub foreground: Retained<super::foreground::Foreground>,
 	glass: Option<LiquidGlass>,
 	classic: Option<classic::ClassicGlass>,
-	pub tint: Hsla,
-	pub strength: f32,
-	pub clear: bool,
-	pub liquid: bool,
+	pub style: OverlayStyle,
 }
 impl Material {
-	pub fn new(window: &Window, sampling_scale: Option<f64>) -> Option<Self> {
-		let metal = platform::native_view(window)?;
-		let parent = unsafe { metal.superview() }?;
+	pub fn new(canvas: &NSView, sampling_scale: Option<f64>) -> Option<Self> {
+		let parent = unsafe { canvas.superview() }?;
 		let mtm = MainThreadMarker::new()?;
-		let backing = NSImageView::initWithFrame(NSImageView::alloc(mtm), metal.frame());
+		let backing = NSImageView::initWithFrame(NSImageView::alloc(mtm), canvas.frame());
 
 		backing.setImageScaling(NSImageScaling::ScaleAxesIndependently);
-		parent.addSubview_positioned_relativeTo(&backing, NSWindowOrderingMode::Below, Some(metal));
+		parent.addSubview_positioned_relativeTo(
+			&backing,
+			NSWindowOrderingMode::Below,
+			Some(canvas),
+		);
 
-		let selection = SelectionView::new(metal.frame(), mtm);
+		let selection = SelectionView::new(canvas.frame(), mtm);
 
 		parent.addSubview_positioned_relativeTo(
 			&selection,
 			NSWindowOrderingMode::Below,
-			Some(metal),
+			Some(canvas),
 		);
 
 		let hover = super::hover::Hover::new(&selection);
-		let enabled = flag("hudGlassEnabled", true);
-		let class = liquid_glass_class().filter(|_| prefers_liquid_glass());
-		let clear = platform::preference("liquidGlassStyle").as_deref() != Some("regular");
-		let (h, s, v, t) = (
-			number("hudTintHue", 0.6399985),
-			number("hudTintSaturation", 0.991548),
-			number("hudTintBrightness", 0.574993),
-			tint_strength(),
-		);
-		let l = v * (1. - s * 0.5);
-		let sat = if l <= 0. || l >= 1. { 0. } else { (v - l) / l.min(1. - l) };
-		let tint = gpui::hsla(h as f32, sat as f32, l as f32, 1.);
-		let glass = class.filter(|_| enabled).map(|class| {
-			let tint = (t > 0.).then(|| tint_color(t * if clear { 0.38 } else { 0.12 }));
+		let style = OverlayStyle::read();
+		let glass = liquid_glass_class().filter(|_| style.liquid).map(|class| {
+			let tint = style.liquid_tint_alpha().map(tint_color);
 
-			LiquidGlass::new(class, metal, &parent, clear, tint.as_deref(), mtm)
+			LiquidGlass::new(class, canvas, &parent, style.clear, tint.as_deref(), mtm)
 		});
-		let classic = (enabled && class.is_none())
-			.then(|| classic::ClassicGlass::new(&parent, metal, ClassicStyle::read()));
+		let classic = style.classic.map(|style| classic::ClassicGlass::new(&parent, canvas, style));
 		let sampling_halo =
 			sampling_scale.map(|scale| (selection.layer().expect("layer-backed selection"), scale));
 		let live_chrome = live::LiveChrome::new(
 			&parent,
-			metal,
+			canvas,
 			mtm,
 			sampling_halo.as_ref().map(|(layer, scale)| (&**layer, *scale)),
 		)?;
 		let foreground = super::foreground::Foreground::new(mtm);
 
-		metal.addSubview(&foreground);
+		canvas.addSubview(&foreground);
 
 		Some(Self {
 			appearance: None,
@@ -116,27 +135,22 @@ impl Material {
 			foreground,
 			glass,
 			classic,
-			tint,
-			strength: t as f32,
-			clear,
-			liquid: enabled && class.is_some(),
+			style,
 		})
 	}
 
-	pub fn begin_live(&mut self, window: &Window) {
+	pub fn begin_live(&mut self, canvas: &NSView) {
 		let Some(glass) = &self.glass else { return };
 
-		if self.clear {
+		if self.style.clear {
 			self.appearance = self.backing.window().and_then(PickerAppearance::acquire);
 		}
 
-		let Some(view) = platform::native_view(window).and_then(|metal| {
-			viewport::Viewport::new(
-				metal,
-				self.backing.bounds(),
-				!self.live_chrome.has_sampling_halo(),
-			)
-		}) else {
+		let Some(view) = viewport::Viewport::new(
+			canvas,
+			self.backing.bounds(),
+			!self.live_chrome.has_sampling_halo(),
+		) else {
 			return;
 		};
 
@@ -162,7 +176,7 @@ impl Material {
 		self.appearance.take();
 
 		if let Some(v) = self.viewport.take() {
-			v.metal.addSubview(&self.foreground);
+			v.canvas.addSubview(&self.foreground);
 			// Neither of the other live views is used after the editor freezes.
 			v.view.removeFromSuperview();
 		}
@@ -203,10 +217,6 @@ impl Material {
 			.map_or(r, |v| v.convertRect_fromView(r, Some(&self.backing)))
 	}
 
-	pub fn has_classic_glass(&self) -> bool {
-		self.classic.is_some()
-	}
-
 	pub fn place(&self, primary: Option<Frame>, loupe: Option<Frame>, desktop: Backdrop<'_>) {
 		let frozen = !matches!(desktop, Backdrop::Live);
 		let scrolling = matches!(desktop, Backdrop::Scrolling(..));
@@ -219,7 +229,13 @@ impl Material {
 			classic.place(live, loupe, toolbar, scrolling);
 		}
 		if let Some(glass) = &self.glass {
-			if let (Backdrop::Scrolling(image, pixels), Some(frame)) = (desktop, toolbar) {
+			let source = match desktop {
+				Backdrop::Live => None,
+				Backdrop::Frozen(image) => Some((image, None)),
+				Backdrop::Scrolling(image, pixels) => Some((image, pixels)),
+			};
+
+			if let (Some((image, pixels)), Some(frame)) = (source, toolbar) {
 				glass.update_backdrop(frame, self.backing.bounds(), image, pixels);
 			} else if !glass.backdrop.isHidden() {
 				glass.backdrop.setHidden(true);
@@ -287,7 +303,7 @@ struct LiquidGlass {
 impl LiquidGlass {
 	fn new(
 		class: &AnyClass,
-		metal: &NSView,
+		canvas: &NSView,
 		parent: &NSView,
 		clear: bool,
 		tint: Option<&NSColor>,
@@ -307,7 +323,7 @@ impl LiquidGlass {
 		parent.addSubview_positioned_relativeTo(
 			&backdrop,
 			NSWindowOrderingMode::Below,
-			Some(metal),
+			Some(canvas),
 		);
 
 		// Batch the two live surfaces in one native backdrop pass. At the default
@@ -323,7 +339,7 @@ impl LiquidGlass {
 		host.setWantsLayer(true);
 		group.setContentView(Some(&content));
 		host.addSubview(&group);
-		parent.addSubview_positioned_relativeTo(&host, NSWindowOrderingMode::Below, Some(metal));
+		parent.addSubview_positioned_relativeTo(&host, NSWindowOrderingMode::Below, Some(canvas));
 
 		let make = || {
 			// Resolve the class at runtime because older supported systems use Classic Glass.
@@ -348,7 +364,11 @@ impl LiquidGlass {
 
 		content.addSubview(&hud);
 		content.addSubview(&loupe);
-		parent.addSubview_positioned_relativeTo(&toolbar, NSWindowOrderingMode::Below, Some(metal));
+		parent.addSubview_positioned_relativeTo(
+			&toolbar,
+			NSWindowOrderingMode::Below,
+			Some(canvas),
+		);
 
 		Self { host, live: group, hud, loupe, toolbar, backdrop, source: RefCell::default() }
 	}
@@ -414,7 +434,7 @@ impl LiquidGlass {
 		frame: NSRect,
 		bounds: NSRect,
 		frozen: &CGImage,
-		pixels: Option<ScreenPixels>,
+		pixels: Option<(ScreenPixels, RectPoints)>,
 	) {
 		let scale = CGImage::width(Some(frozen)) as f64 / bounds.size.width;
 		let crop = RectPoints::new(
@@ -425,16 +445,47 @@ impl LiquidGlass {
 		);
 		// Keep just the toolbar pixels. Holding a display buffer behind the glass
 		// takes a slot away from the stream used for stitching.
-		let live = pixels.and_then(|pixels| pixels.crop(crop));
-		let same_frame = self.backdrop.frame() == frame;
-		let patch = match &live {
-			Some(image) if same_frame && self.source.borrow().as_ref() == Some(image) => return,
-			Some(image) => hdr::sdr_layer(image.as_image()).ok(),
-			None if same_frame && self.backdrop.image().is_some() => return,
-			None => CGImage::with_image_in_rect(Some(frozen), hdr::pixel_rect(crop)),
-		};
+		let live = pixels.and_then(|(pixels, region)| {
+			let area = region.scaled(scale as f32);
 
-		if let Some(patch) = patch {
+			pixels.crop(RectPoints::new(
+				crop.x.checked_sub(area.x)?,
+				crop.y.checked_sub(area.y)?,
+				crop.width,
+				crop.height,
+			))
+		});
+
+		if self.backdrop.frame() == frame
+			&& self.backdrop.image().is_some()
+			&& self.source.borrow().as_ref() == live.as_ref()
+		{
+			return;
+		}
+
+		let still;
+		let image = if let Some(image) = &live {
+			image.as_image()
+		} else {
+			let Some(patch) = CGImage::with_image_in_rect(Some(frozen), hdr::pixel_rect(crop))
+			else {
+				return;
+			};
+			let Ok(image) = capture::draw_rgba(&patch) else { return };
+
+			still = image;
+
+			&still
+		};
+		// Keep page colors under the glass, but remove letter-sized details
+		// that compete with icons and style labels in either toolbar state.
+		let sample = imageops::thumbnail(
+			image,
+			(frame.size.width / 6.).ceil() as u32,
+			(frame.size.height / 6.).ceil() as u32,
+		);
+
+		if let Ok(patch) = hdr::sdr_layer(&sample) {
 			let bitmap = NSImage::initWithCGImage_size(NSImage::alloc(), &patch, frame.size);
 
 			self.backdrop.setFrame(frame);

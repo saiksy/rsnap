@@ -1,23 +1,27 @@
 //! Edit a finished capture without changing the saved preferences.
 
-use gpui::{Context, Div, KeyDownEvent, ParentElement as _, Styled as _, Window};
-
 use crate::macos::{
-	editor::{Editor, Preview, TILE},
+	editor::{Editor, Preview},
+	host::{Host, Shortcut},
 	material::Frame,
-	overlay::{
-		Overlay, Phase,
-		chrome::{self, Button},
-	},
+	overlay::{Overlay, Phase, chrome::Button},
 	settings,
 };
-use rsnap_capture_core::{GlobalRect, HostEvent, HostReport, RectPoints, ToolbarItemKind};
+use rsnap_capture_core::{
+	GlobalRect, HostEffectKind, HostEvent, HostReport, RectPoints, ToolbarItemKind,
+};
+
+pub(super) enum Finish {
+	Review,
+	Cut,
+	Export(HostEffectKind),
+}
 
 #[derive(Default)]
 pub(super) struct Review {
 	pub cutting: bool,
 	start: Option<u32>,
-	draft: Option<RectPoints>,
+	pub(super) draft: Option<RectPoints>,
 }
 impl Review {
 	pub fn reset(&mut self) {
@@ -30,25 +34,24 @@ impl Review {
 }
 
 impl Overlay {
-	pub(super) fn message(&mut self, message: &str, cx: &mut Context<Self>) {
+	pub(super) fn message(&mut self, message: &str, host: &Host<Self>) {
 		self.core.handle_host_report(HostReport::StatusMessage { message: message.into() });
-		cx.notify();
+		host.changed();
 	}
 
-	pub(super) fn finish_scroll(
-		&mut self,
-		tool: Option<Button>,
-		w: &Window,
-		cx: &mut Context<Self>,
-	) {
-		if self.busy {
+	pub(super) fn finish_scroll(&mut self, action: Finish, host: &Host<Self>) {
+		if self.busy || self.editor.as_ref().is_some_and(Editor::dragging) {
 			return;
 		}
 
+		let Some(r) = self.core.scene_model().frozen_selection else { return };
+		let Some(editor) = &mut self.editor else { return };
 		let Some(scroll) = &mut self.scroll else { return };
 
+		editor.finish_text(self.style.text);
 		scroll.input.stop();
 		scroll.hint_timer.take();
+		self.edit_task.take();
 
 		// Stop new frames, but let the reader consume its last wake and the
 		// stitcher register all pending samples before opening the editor.
@@ -57,58 +60,74 @@ impl Overlay {
 		}
 
 		let observer = self.scroll_task.take();
-
-		self.busy = true;
-		self.scroll_task = Some(cx.spawn_in(w, async move |this, cx| {
+		let stitcher = scroll.stitcher.clone();
+		let job = editor.job(r, self.style.text);
+		let finished = smol::spawn(async move {
 			if let Some(observer) = observer {
 				observer.await;
 			}
 
-			let _ = this.update_in(cx, |this, w, cx| this.open_stitched_image(tool, w, cx));
+			let images = stitcher.lock().ok()?;
+			// An annotation cannot extend a full capture. In particular, do not
+			// wait for text layout before opening a full-length image for review.
+			let image = if images.sdr.viewport_end() == images.sdr.export().height() {
+				images.sdr.export_snapshot()
+			} else {
+				images.sdr.selected_snapshot(job.annotated_end())
+			};
+			let top = images.sdr.current_viewport_top_y() as u32;
+			let hdr = if job.has_annotations() { None } else { images.hdr.clone() };
+
+			Some((image, top, hdr))
+		});
+
+		self.busy = true;
+		self.scroll_task = Some(host.run(async move |this| {
+			let result = finished.await;
+			let _ = this.call(|this, host| {
+				this.busy = false;
+
+				let queued = this.queued_export.take();
+				let Some((image, top, hdr)) = result else {
+					this.message(t!("Could not open the stitched image."), host);
+
+					return;
+				};
+				let Some(editor) = &mut this.editor else { return };
+
+				editor.finish_scroll(r, image, top);
+
+				this.window_shape = None;
+
+				// Keep the viewport on screen during direct output. Rendering a full
+				// second copy is necessary only if the user stays in the editor.
+				match (action, queued) {
+					(Finish::Export(effect), _) | (_, Some(effect)) =>
+						this.submit_export(effect, r, hdr, host),
+					(Finish::Review, None) => this.open_scroll_review(host),
+					(Finish::Cut, None) => {
+						this.open_scroll_review(host);
+						this.toggle_cut(host);
+					},
+				}
+			});
 		}));
 
-		cx.notify();
+		host.changed();
 	}
 
-	fn open_stitched_image(
-		&mut self,
-		tool: Option<Button>,
-		w: &mut Window,
-		cx: &mut Context<Self>,
-	) {
-		self.busy = false;
-
-		let Some(scroll) = &self.scroll else { return };
-		let Ok(images) = scroll.stitcher.lock() else {
-			self.message(t!("Could not open the stitched image."), cx);
-
-			return;
-		};
-		let image = images.sdr.export_snapshot();
-
-		drop(images);
-
+	pub(super) fn open_scroll_review(&mut self, host: &Host<Self>) {
 		self.scroll.take();
 
-		self.window_shape = None;
-
-		self.undo_frames.clear();
-		self.redo_frames.clear();
-		self.edit_task.take();
-
-		self.editor = Some(Editor::from_image(image, true));
-
-		self.show_snapshot();
-		self.focus_editor(w, cx);
-
-		if let Some(button) = tool {
-			self.apply_button(button, w, cx);
-		} else {
-			self.select_pointer();
+		if let Some(editor) = &mut self.editor {
+			editor.preview = Preview::Tiles(Vec::new());
 		}
 
-		self.refresh_edit(w, cx);
-		cx.notify();
+		self.show_snapshot();
+		self.focus_editor(host);
+		self.select_pointer();
+		self.refresh_edit(host);
+		host.changed();
 	}
 
 	fn select_pointer(&mut self) {
@@ -117,7 +136,7 @@ impl Overlay {
 			.handle_host_event(HostEvent::ToolbarItemInvoked { item: ToolbarItemKind::Pointer });
 	}
 
-	pub(super) fn toggle_cut(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+	pub(super) fn toggle_cut(&mut self, host: &Host<Self>) {
 		if self.busy
 			|| self.scroll.is_some()
 			|| self.transform.is_some()
@@ -129,7 +148,7 @@ impl Overlay {
 		let Some(r) = self.core.scene_model().frozen_selection else { return };
 		let cutting = self.review.cutting;
 
-		self.tool(ToolbarItemKind::Pointer, w, cx);
+		self.tool(ToolbarItemKind::Pointer, host);
 
 		if cutting {
 			return;
@@ -140,37 +159,32 @@ impl Overlay {
 
 		self.review.cutting = self.editor.is_some();
 
-		cx.notify();
+		host.changed();
 	}
 
-	pub(super) fn review_key(
-		&mut self,
-		event: &KeyDownEvent,
-		w: &mut Window,
-		cx: &mut Context<Self>,
-	) -> bool {
-		if event.keystroke.key == "escape"
-			&& !event.keystroke.modifiers.modified()
+	pub(super) fn review_key(&mut self, event: &Shortcut, host: &Host<Self>) -> bool {
+		if event.key == "escape"
+			&& !event.modified()
 			&& self.editor.as_mut().is_some_and(Editor::cancel_drag)
 		{
-			self.refresh_edit(w, cx);
+			self.refresh_edit(host);
 
 			return true;
 		}
 		if self.busy
 			|| self.core.scene_model().frozen_selection.is_none()
 			|| self.editor.as_ref().is_some_and(Editor::interacting)
-			|| event.keystroke.modifiers.modified()
+			|| event.modified()
 		{
 			return false;
 		}
 
-		match event.keystroke.key.as_str() {
-			"x" if !event.is_held && !self.review.pending() =>
-				self.press_button(Button::Cut, w, cx),
-			"enter" if self.scroll.is_some() => self.finish_scroll(None, w, cx),
-			"escape" if self.review.cutting && !event.is_held => {
-				self.tool(ToolbarItemKind::Pointer, w, cx);
+		match event.key.as_str() {
+			"x" if !event.repeated && !self.review.pending() =>
+				self.press_button(Button::Cut, host),
+			"enter" if self.scroll.is_some() => self.finish_scroll(Finish::Review, host),
+			"escape" if self.review.cutting && !event.repeated => {
+				self.tool(ToolbarItemKind::Pointer, host);
 			},
 			_ => return false,
 		}
@@ -184,8 +198,7 @@ impl Overlay {
 		x: f64,
 		y: f64,
 		phase: Phase,
-		w: &Window,
-		cx: &mut Context<Self>,
+		host: &Host<Self>,
 	) {
 		if phase == Phase::Move {
 			return;
@@ -195,7 +208,7 @@ impl Overlay {
 		let scale = f64::from(editor.scale(r));
 		let (width, height) = editor.dimensions();
 		let py = (y + f64::from(editor.offset)) * scale;
-		let row = (py as u32).min(height - 1);
+		let row = cut_row(py, height, scale);
 
 		if phase == Phase::Down {
 			if x < 0.
@@ -225,20 +238,20 @@ impl Overlay {
 					if settings::show_cut_marker() { (14. * scale).round() as u32 } else { 0 };
 
 				if !editor.cut(rect.y..rect.y + rect.height, marker) {
-					self.message(t!("Keep at least one row."), cx);
+					self.message(t!("Keep at least one row."), host);
 
 					return;
 				}
 
 				self.select_pointer();
 				self.redo_frames.clear();
-				self.refresh_edit(w, cx);
+				self.refresh_edit(host);
 			}
 		} else {
 			self.review.draft = Some(rect);
 		}
 
-		cx.notify();
+		host.changed();
 	}
 }
 
@@ -255,62 +268,35 @@ impl Overlay {
 
 		((r.x - m.origin.x) as f32, (r.y - m.origin.y) as f32, r.width as f32, height)
 	}
+}
 
-	pub(super) fn viewport(&self, r: GlobalRect, editor: &Editor) -> Div {
-		let frame @ (_, _, width, height) = self.selection_frame(r);
-		let mut view = chrome::frame(frame).overflow_hidden();
-		let scale = editor.scale(r);
-		let region = |a: RectPoints| {
-			chrome::frame((
-				a.x as f32 / scale,
-				a.y as f32 / scale - editor.offset,
-				a.width as f32 / scale,
-				a.height as f32 / scale,
-			))
-		};
+// A drag can start on the last addressable point of a Retina image. Include
+// its outermost pixel so a trim cannot leave a one-pixel strip at the seam.
+fn cut_row(pixel: f64, height: u32, scale: f64) -> u32 {
+	if pixel < scale {
+		0
+	} else if pixel >= f64::from(height) - scale {
+		height - 1
+	} else {
+		pixel as u32
+	}
+}
 
-		match &editor.preview {
-			Preview::Native => {},
-			Preview::Tiles(tiles) => {
-				if editor.stitched {
-					view = view.bg(gpui::rgb(0x212328));
-				}
+#[cfg(test)]
+mod tests {
+	use crate::macos::overlay::review;
 
-				for (i, (h, image)) in tiles.iter().enumerate() {
-					let top = (i as u32 * TILE) as f32 / scale - editor.offset;
-					let h = *h as f32 / scale;
-
-					if top < height && top + h > 0. {
-						view = view.child(
-							chrome::frame((0., top, width, h))
-								.child(gpui::img(image.clone()).size_full()),
-						);
-					}
-				}
-			},
+	#[test]
+	fn scissors_reach_the_outer_pixel_from_the_last_display_point() {
+		for scale in [1., 2., 3.] {
+			assert_eq!(review::cut_row(0., 1_728, scale), 0);
+			assert_eq!(review::cut_row(scale - 1., 1_728, scale), 0);
+			assert_eq!(review::cut_row(1_728. - scale, 1_728, scale), 1_727);
+			assert_eq!(review::cut_row(1_800., 1_728, scale), 1_727);
+			assert_eq!(review::cut_row(1_440., 1_728, scale), 1_440);
 		}
 
-		if let Some(a) = self.review.draft {
-			view = view.child(
-				region(a).bg(gpui::rgba(0x3685f86b)).border_1().border_color(gpui::rgb(0x489cff)),
-			);
-		}
-
-		let full = editor.dimensions().1 as f32 / scale;
-
-		if full > height {
-			let thumb = (height * height / full).max(12.).min(height);
-			let top = (height - thumb) * editor.offset / (full - height);
-
-			view = view.child(
-				chrome::frame((width - 6., top, 5., thumb))
-					.rounded_full()
-					.bg(gpui::rgba(0x787878bb))
-					.border_1()
-					.border_color(gpui::rgba(0xffffff99)),
-			);
-		}
-
-		view
+		assert_eq!(review::cut_row(1_725.5, 1_728, 2.), 1_725);
+		assert_eq!(review::cut_row(1_726., 1_728, 1.), 1_726);
 	}
 }

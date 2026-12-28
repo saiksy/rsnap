@@ -14,36 +14,36 @@ const HEIGHT: f64 = 292.;
 
 pub(super) struct Viewport {
 	pub(super) view: Retained<NSView>,
-	pub(super) metal: Retained<NSView>,
+	pub(super) canvas: Retained<NSView>,
 	layer: Retained<CALayer>,
 	translation: Cell<NSPoint>,
 	pointer_y: Cell<Option<f64>>,
 	contains_halo: bool,
 }
 impl Viewport {
-	pub(super) fn new(metal: &NSView, screen: NSRect, contains_halo: bool) -> Option<Self> {
+	pub(super) fn new(canvas: &NSView, screen: NSRect, contains_halo: bool) -> Option<Self> {
 		if screen.size.width <= WIDTH && screen.size.height <= HEIGHT {
 			return None;
 		}
 
-		let parent = unsafe { metal.superview() }?;
+		let parent = unsafe { canvas.superview() }?;
 		let height = screen.size.height.min(HEIGHT);
 		let initial =
 			selection::rect(0., screen.size.height - height, screen.size.width.min(WIDTH), height);
-		let view = NSView::initWithFrame(NSView::alloc(metal.mtm()), initial);
+		let view = NSView::initWithFrame(NSView::alloc(canvas.mtm()), initial);
 
 		view.setWantsLayer(true);
 
 		let layer = view.layer()?;
 
 		layer.setMasksToBounds(true);
-		// GPUI keeps the original full-window surface for hits, messages, and the frozen editor.
-		parent.addSubview_positioned_relativeTo(&view, NSWindowOrderingMode::Below, Some(metal));
+		// Keep the original full-window surface for hits, messages, and the frozen editor.
+		parent.addSubview_positioned_relativeTo(&view, NSWindowOrderingMode::Below, Some(canvas));
 		view.setBoundsOrigin(initial.origin);
 
 		Some(Self {
 			view,
-			metal: metal.retain(),
+			canvas: canvas.retain(),
 			layer,
 			translation: Cell::default(),
 			pointer_y: Cell::default(),
@@ -110,11 +110,15 @@ fn viewport_footprint(
 	halo: Option<NSRect>,
 	panels: [Option<NSRect>; 2],
 ) -> Option<NSRect> {
-	let bounds = halo
+	let mut frames = halo
 		.map(|halo| CGRectInset(halo, -18., -18.))
 		.into_iter()
-		.chain(panels.into_iter().flatten())
-		.reduce(|left, right| CGRectUnion(left, right))?;
+		.chain(panels.into_iter().flatten());
+	let mut bounds = frames.next()?;
+
+	for frame in frames {
+		bounds = CGRectUnion(bounds, frame);
+	}
 
 	Some(CGRectIntersection(CGRectInset(bounds, -8., -8.), screen))
 }
@@ -314,6 +318,17 @@ mod tests {
 
 			assert!(CGRectContainsRect(viewport, local));
 			assert_eq!(CGRectOffset(local, shift.x, shift.y), required);
+		}
+	}
+
+	#[test]
+	fn pads_and_clips_a_single_panel_in_either_slot() {
+		let screen = selection::rect(0., 0., 200., 100.);
+		let panel = selection::rect(140., 75., 56., 20.);
+		let expected = selection::rect(132., 67., 68., 33.);
+
+		for panels in [[Some(panel), None], [None, Some(panel)]] {
+			assert_eq!(viewport::viewport_footprint(screen, None, panels), Some(expected));
 		}
 	}
 
